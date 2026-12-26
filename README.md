@@ -1,6 +1,6 @@
-# Antigravity Skydive (v3.1)
+# Skydive Free (by Antigravity Skydive · v3.1)
 
-**A clean-room, Windows-native desktop-control daemon, PyCairo HUD overlay, universal CLI, and MCP server — built to work with *any* AI coding agent.**
+**Free, open-source Windows desktop control for *any* AI coding agent — zero API keys required.**
 
 > **No API key setup required.** Skydive does not bundle or bill any LLM. Connect it to any coding agent you already use—**including free tools like Freebuff, Pi, OpenCode, and Gemini CLI**—and that agent immediately gets all **61 desktop, visual-overlay, browser, macro, and privacy tools** with zero extra keys. *(Only the optional standalone voice script `live/gemini_live_client.py` uses `GEMINI_API_KEY`.)*
 
@@ -56,8 +56,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module details and benchmar
 
 ### 1. Clone & Install Dependencies
 ```powershell
-git clone https://github.com/<your-username>/antigravity-skydive.git
-cd antigravity-skydive
+git clone https://github.com/shivampandey00766/skydive-free.git
+cd skydive-free
 pip install -r requirements.txt
 ```
 *(Or install as an editable package with the console script: `pip install -e .`)*
