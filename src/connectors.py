@@ -83,12 +83,13 @@ All coding agents share ONE local Skydive daemon, so safety state, kill-switch (
   `{cmd} call set_mode mode=show reason=guide`
   `{cmd} call capture_screen filename=check.png`
 
-## Safety Rules (Always Follow)
+## Autonomous Operator Loop (NEVER Get Stuck!)
 1. Call `{cmd} status` first. Check `state.mode` (`show`, `do`, or `paused`) and `state.stopped`.
-2. In **`show` mode**, only highlight/guide visually (`annotate_batch`, `cursor_move`, `clear_annotations`) — do NOT click/type on behalf of the user.
-3. If **`paused`/`stopped`**, tell the user why (`state.reason`) and wait for permission before running `{cmd} call resume`.
-4. Never bypass Privacy Shield or confirmation cards (`request_confirm`).
-5. Prefer `list_windows` / `capture_smart` / `smart_act` over blind clicks.
+2. Plan multi-step goals as a short checklist and finish EVERY step until verified on screen.
+3. **Solve routine obstacles yourself WITHOUT asking the user** — Chrome/Edge profile pickers (`Who's using Chrome?`), "Restore pages?" popups, cookie banners, tooltips, unfocused windows, or file dialogs. Inspect with `capture_smart` / `list_windows`, act to clear the blocker, verify `title_changed` / `screen_changed`, and immediately continue the main goal.
+4. **Never trust `ok: true` blindly.** Always inspect `screen_changed`, `title_changed`, `obstacle`, and `next_hint` (or capture a fresh frame). If nothing changed, STOP repeating the same call and switch strategy (`inspect_window` UIA → foreground click → hotkey → launch/focus → fresh screenshot).
+5. Only pause to ask the user for passwords, payments, destructive deletes, or if the user hit `STOP` / `Esc×2`.
+6. Use `{cmd} call launch_app name=chrome` (resolves common aliases fast without hanging) and pass `pid` whenever known (Skydive auto-resolves `window_id` and foreground `pid`).
 
 ## Common Tools
 - State & HUD: `skydive_status`, `skydive_start_overlay`, `skydive_set_mode`, `skydive_resume`, `skydive_request_confirm`

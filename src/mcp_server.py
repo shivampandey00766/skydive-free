@@ -79,10 +79,40 @@ from src.safety import (
 from src.step_verify import verify_post_condition, wait_for_window_title
 from src.tutor import get_tutor
 from src.vision_diff import get_vision_gate
+from src.win_compat import (
+    _quick_region_sig,
+    detect_obstacle,
+    extract_browser_ids,
+    get_process_exe_name,
+    get_window_title,
+    is_bg_unavailable,
+    is_chromium_or_electron,
+    is_unverifiable_bg_effect,
+    launch_app_fast,
+    resolve_app_path,
+    resolve_foreground_pid,
+    resolve_window_id,
+    wait_brief_change,
+)
 
 INBOX_FILE = LOGS_DIR / "inbox.jsonl"
 
-mcp = FastMCP("antigravity-skydive")
+AUTONOMOUS_PLAYBOOK = (
+    "You control a real Windows PC through Antigravity Skydive. Operate like an autonomous, observant human:\n"
+    "1. Check `skydive_status` first. Respect `paused`/`STOP` (only ask before resuming if stopped by user).\n"
+    "2. Plan multi-step goals as a short checklist and finish EVERY step before reporting done.\n"
+    "3. Handle routine obstacles WITHOUT asking the user: Chrome/Edge profile pickers ('Who's using Chrome?'), "
+    "'Restore pages?' popups, cookie banners, 'Got it' tooltips, unfocused windows, or file dialogs. "
+    "See them via `skydive_capture_fast`/`smart`, click through them, verify `title_changed`/`screen_changed`, and continue.\n"
+    "4. NEVER trust `ok: true` blindly! Check `screen_changed`, `title_changed`, `obstacle`, and `next_hint` "
+    "returned by every action, or grab a fresh `skydive_capture_fast` frame. If nothing changed, STOP repeating "
+    "the same call—try another strategy (UIA via `skydive_inspect_window`, foreground click, hotkey, or fresh screenshot).\n"
+    "5. Use `skydive_launch_app(name='chrome')` (resolves common aliases fast) and always pass `pid` (or let "
+    "Skydive auto-resolve foreground `pid` / `window_id`). Only pause to ask the user for passwords, payments, "
+    "or genuinely destructive/irreversible actions."
+)
+
+mcp = FastMCP("antigravity-skydive", instructions=AUTONOMOUS_PLAYBOOK)
 _cua = get_cua_client()
 _mss_local = threading.local()
 
@@ -104,9 +134,7 @@ def _call_cua(tool: str, arguments: dict[str, Any] | None = None, timeout: float
 
 
 def _is_background_unavailable(res: dict[str, Any]) -> bool:
-    if res.get("ok"):
-        return False
-    return "background_unavailable" in json.dumps(res).lower()
+    return is_bg_unavailable(res)
 
 
 def _fast_grab_jpeg(
@@ -334,9 +362,16 @@ def skydive_list_windows(on_screen_only: bool = True, fast: bool = True) -> dict
 
 
 @mcp.tool()
-def skydive_inspect_window(pid: int) -> dict[str, Any]:
-    """Inspect a window's structured Windows UIA accessibility tree via cua-driver."""
-    return _call_cua("get_window_state", {"pid": pid})
+def skydive_inspect_window(pid: int, window_id: int | None = None) -> dict[str, Any]:
+    """Inspect a window's structured Windows UIA accessibility tree via cua-driver (auto-resolves window_id)."""
+    wid = window_id if window_id is not None else resolve_window_id(pid)
+    args: dict[str, Any] = {"pid": pid}
+    if wid is not None:
+        args["window_id"] = wid
+    res = _call_cua("get_window_state", args)
+    if wid is not None:
+        res["window_id"] = wid
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -551,11 +586,19 @@ def skydive_click(
         push_cursor(ox, oy, label=label or tool.replace("_", " "), duration_ms=110)
         push_ripple(ox, oy, kind=r_kind)
 
+    resolved_wid = window_id if window_id is not None else resolve_window_id(pid)
+    before_title = get_window_title(resolved_wid)
+    before_sig = _quick_region_sig(resolved_wid)
+    exe_name = get_process_exe_name(pid)
+    chromium = is_chromium_or_electron(pid)
+
     args: dict[str, Any] = {"pid": pid, "x": x, "y": y}
-    if window_id is not None:
-        args["window_id"] = window_id
+    if resolved_wid is not None:
+        args["window_id"] = resolved_wid
     res = _call_cua(tool, args)
-    if _is_background_unavailable(res):
+    used_mode = "background"
+    need_fg = _is_background_unavailable(res) or (chromium and is_unverifiable_bg_effect(res))
+    if need_fg:
         ok_now, msg_now = check_fence(epoch, require_do_mode=True)
         if not ok_now:
             _set_acting(False, "")
@@ -563,13 +606,28 @@ def skydive_click(
         prev_hwnd = capture_foreground_hwnd()
         mark_agent_input()
         args["delivery_mode"] = "foreground"
+        used_mode = "foreground"
         try:
             res = _call_cua(tool, args)
         finally:
             restore_foreground_hwnd(prev_hwnd)
+    tc, sc, after_title = wait_brief_change(resolved_wid, before_title, before_sig)
+    obs = detect_obstacle(after_title, exe_name)
     _set_acting(False, "")
     log_action(tool, args, json.dumps(res)[:300])
-    return res
+    out = {
+        **res,
+        "delivery_used": used_mode,
+        "window_id": resolved_wid,
+        "title_changed": tc,
+        "screen_changed": sc,
+        "after_title": after_title,
+    }
+    if obs:
+        out["obstacle"] = obs
+    elif res.get("ok") and not sc:
+        out["next_hint"] = "Window title and pixels did not change after click. Capture a fresh screenshot to verify target coordinates or check if a modal/profile picker blocked the click."
+    return out
 
 
 @mcp.tool()
@@ -655,7 +713,13 @@ def skydive_drag(
 
 
 @mcp.tool()
-def skydive_type(pid: int, text: str, confirm: bool = False, prompt_hud: bool = True) -> dict[str, Any]:
+def skydive_type(
+    pid: int,
+    text: str,
+    window_id: int | None = None,
+    confirm: bool = False,
+    prompt_hud: bool = True,
+) -> dict[str, Any]:
     """Type text into a target window via cua-driver, with Privacy Shield, IsPassword guard & risk gate."""
     epoch = get_run_epoch()
     allowed, msg = check_fence(epoch, require_do_mode=True)
@@ -683,30 +747,74 @@ def skydive_type(pid: int, text: str, confirm: bool = False, prompt_hud: bool = 
     ok_now, msg_now = check_fence(epoch, require_do_mode=True)
     if not ok_now:
         return {"ok": False, "blocked": True, "error": msg_now}
+    resolved_wid = window_id if window_id is not None else resolve_window_id(pid)
     _set_acting(True, f"Typing {len(text)} chars")
-    res = _call_cua("type_text", {"pid": pid, "text": text})
+    args: dict[str, Any] = {"pid": pid, "text": text}
+    if resolved_wid is not None:
+        args["window_id"] = resolved_wid
+    res = _call_cua("type_text", args)
+    used_mode = "background"
+    if _is_background_unavailable(res) or (is_chromium_or_electron(pid) and is_unverifiable_bg_effect(res)):
+        ok_fg, msg_fg = check_fence(epoch, require_do_mode=True)
+        if not ok_fg:
+            _set_acting(False, "")
+            return {"ok": False, "blocked": True, "error": msg_fg}
+        prev_hwnd = capture_foreground_hwnd()
+        mark_agent_input()
+        args["delivery_mode"] = "foreground"
+        used_mode = "foreground"
+        try:
+            res = _call_cua("type_text", args)
+        finally:
+            restore_foreground_hwnd(prev_hwnd)
     _set_acting(False, "")
-    log_action("skydive_type", {"pid": pid, "text": text}, json.dumps(res)[:300], verdict.level)
-    return res
+    log_action("skydive_type", {"pid": pid, "len": len(text), "mode": used_mode}, json.dumps(res)[:300], verdict.level)
+    return {**res, "delivery_used": used_mode, "window_id": resolved_wid}
 
 
 @mcp.tool()
-def skydive_press_key(pid: int, key: str) -> dict[str, Any]:
-    """Press a single key inside a target window via cua-driver."""
-    allowed, msg = ensure_can_act(require_do_mode=True)
+def skydive_press_key(pid: int, key: str, window_id: int | None = None) -> dict[str, Any]:
+    """Press a single key inside a target window (background-first with foreground escalation)."""
+    epoch = get_run_epoch()
+    allowed, msg = check_fence(epoch, require_do_mode=True)
     if not allowed:
         return {"ok": False, "blocked": True, "error": msg}
+    resolved_wid = window_id if window_id is not None else resolve_window_id(pid)
     _set_acting(True, f"Key: {key}")
-    res = _call_cua("press_key", {"pid": pid, "key": key})
+    args: dict[str, Any] = {"pid": pid, "key": key}
+    if resolved_wid is not None:
+        args["window_id"] = resolved_wid
+    res = _call_cua("press_key", args)
+    used_mode = "background"
+    if _is_background_unavailable(res) or (is_chromium_or_electron(pid) and is_unverifiable_bg_effect(res)):
+        ok_fg, msg_fg = check_fence(epoch, require_do_mode=True)
+        if not ok_fg:
+            _set_acting(False, "")
+            return {"ok": False, "blocked": True, "error": msg_fg}
+        prev_hwnd = capture_foreground_hwnd()
+        mark_agent_input()
+        args["delivery_mode"] = "foreground"
+        used_mode = "foreground"
+        try:
+            res = _call_cua("press_key", args)
+        finally:
+            restore_foreground_hwnd(prev_hwnd)
     _set_acting(False, "")
-    log_action("skydive_press_key", {"pid": pid, "key": key}, json.dumps(res)[:300])
-    return res
+    log_action("skydive_press_key", {"pid": pid, "key": key, "mode": used_mode}, json.dumps(res)[:300])
+    return {**res, "delivery_used": used_mode, "window_id": resolved_wid}
 
 
 @mcp.tool()
-def skydive_hotkey(keys: list[str], confirm: bool = False, prompt_hud: bool = True) -> dict[str, Any]:
-    """Send a hotkey combination via cua-driver, gating disruptive chords with inline HUD card."""
-    allowed, msg = ensure_can_act(require_do_mode=True)
+def skydive_hotkey(
+    keys: list[str],
+    pid: int | None = None,
+    window_id: int | None = None,
+    confirm: bool = False,
+    prompt_hud: bool = True,
+) -> dict[str, Any]:
+    """Send a hotkey combination (auto-resolves foreground pid/window_id & escalates to foreground)."""
+    epoch = get_run_epoch()
+    allowed, msg = check_fence(epoch, require_do_mode=True)
     if not allowed:
         return {"ok": False, "blocked": True, "error": msg}
     verdict = check_hotkey_safety(keys)
@@ -723,11 +831,32 @@ def skydive_hotkey(keys: list[str], confirm: bool = False, prompt_hud: bool = Tr
         else:
             log_action("skydive_hotkey", {"keys": keys}, verdict.reason, verdict.level)
             return {"ok": False, "needs_confirmation": True, "error": verdict.reason}
+    target_pid = pid if pid is not None else resolve_foreground_pid()
+    resolved_wid = window_id if window_id is not None else (resolve_window_id(target_pid) if target_pid else None)
+    args: dict[str, Any] = {"keys": keys}
+    if target_pid is not None:
+        args["pid"] = int(target_pid)
+    if resolved_wid is not None:
+        args["window_id"] = int(resolved_wid)
     _set_acting(True, "+".join(keys))
-    res = _call_cua("hotkey", {"keys": keys})
+    res = _call_cua("hotkey", args)
+    used_mode = "background"
+    if _is_background_unavailable(res) or (target_pid and is_chromium_or_electron(target_pid) and is_unverifiable_bg_effect(res)):
+        ok_fg, msg_fg = check_fence(epoch, require_do_mode=True)
+        if not ok_fg:
+            _set_acting(False, "")
+            return {"ok": False, "blocked": True, "error": msg_fg}
+        prev_hwnd = capture_foreground_hwnd()
+        mark_agent_input()
+        args["delivery_mode"] = "foreground"
+        used_mode = "foreground"
+        try:
+            res = _call_cua("hotkey", args)
+        finally:
+            restore_foreground_hwnd(prev_hwnd)
     _set_acting(False, "")
-    log_action("skydive_hotkey", {"keys": keys}, json.dumps(res)[:300], verdict.level)
-    return res
+    log_action("skydive_hotkey", {"keys": keys, "pid": target_pid, "mode": used_mode}, json.dumps(res)[:300], verdict.level)
+    return {**res, "pid": target_pid, "window_id": resolved_wid, "delivery_used": used_mode}
 
 
 @mcp.tool()
@@ -737,23 +866,28 @@ def skydive_launch_app(
     additional_arguments: list[str] | None = None,
     urls: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Launch a Windows app in the background (without stealing focus) via cua-driver."""
+    """Launch a Windows app fast (resolves aliases like 'chrome', 'brave', 'edge', 'notepad', 'code')."""
     allowed, msg = ensure_can_act(require_do_mode=True)
     if not allowed:
         return {"ok": False, "blocked": True, "error": msg}
-    args: dict[str, Any] = {}
-    if path:
-        args["path"] = path
-    elif name:
-        args["name"] = name
-    if additional_arguments:
-        args["additional_arguments"] = additional_arguments
-    if urls:
-        args["urls"] = urls
-    _set_acting(True, f"Launching {name or Path(path).name}")
-    res = _call_cua("launch_app", args)
+    resolved_exe = resolve_app_path(name=name, path=path)
+    label = name or (Path(path).name if path else "app")
+    _set_acting(True, f"Launching {label}")
+    if resolved_exe:
+        res = launch_app_fast(resolved_exe, additional_arguments=additional_arguments, urls=urls)
+    else:
+        args: dict[str, Any] = {}
+        if path:
+            args["path"] = path
+        elif name:
+            args["name"] = name
+        if additional_arguments:
+            args["additional_arguments"] = additional_arguments
+        if urls:
+            args["urls"] = urls
+        res = _call_cua("launch_app", args)
     _set_acting(False, "")
-    log_action("skydive_launch_app", args, json.dumps(res)[:300])
+    log_action("skydive_launch_app", {"name": name, "path": resolved_exe or path, "urls": urls or []}, json.dumps(res)[:300])
     return res
 
 
@@ -949,7 +1083,12 @@ def skydive_batch(
                 elif op == "key":
                     r = skydive_press_key(int(act["pid"]), str(act["key"]))
                 elif op == "hotkey":
-                    r = skydive_hotkey(list(act.get("keys", [])), confirm=bool(act.get("confirm", False)))
+                    r = skydive_hotkey(
+                        list(act.get("keys", [])),
+                        pid=act.get("pid"),
+                        window_id=act.get("window_id"),
+                        confirm=bool(act.get("confirm", False)),
+                    )
                 elif op == "scroll":
                     r = skydive_scroll(
                         pid=int(act["pid"]),
@@ -1037,12 +1176,29 @@ def skydive_browser_navigate(pid: int, url: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def skydive_browser_click(pid: int, ref: str = "", x: int | None = None, y: int | None = None) -> dict[str, Any]:
-    """Click a browser DOM ref or viewport coordinate via CDP."""
+def skydive_browser_click(
+    pid: int,
+    ref: str = "",
+    x: int | None = None,
+    y: int | None = None,
+    target_id: str = "",
+    tab_id: str = "",
+) -> dict[str, Any]:
+    """Click a browser DOM ref or viewport coordinate via CDP (auto-discovers target_id/tab_id)."""
     allowed, msg = ensure_can_act(require_do_mode=True)
     if not allowed:
         return {"ok": False, "blocked": True, "error": msg}
-    args: dict[str, Any] = {"pid": pid}
+    tid, tab = target_id, tab_id
+    if not (tid and tab):
+        bstate = _call_cua("get_browser_state", {"pid": pid})
+        d_tid, d_tab = extract_browser_ids(bstate)
+        tid, tab = tid or (d_tid or ""), tab or (d_tab or "")
+    if not (tid and tab):
+        return {
+            "ok": False,
+            "error": "No active CDP target_id/tab_id found for this browser PID. Run skydive_browser_prepare or click visually via skydive_click.",
+        }
+    args: dict[str, Any] = {"target_id": tid, "tab_id": tab}
     if ref:
         args["ref"] = ref
     if x is not None and y is not None:
@@ -1056,7 +1212,14 @@ def skydive_browser_click(pid: int, ref: str = "", x: int | None = None, y: int 
 
 
 @mcp.tool()
-def skydive_browser_type(pid: int, text: str, ref: str = "", confirm: bool = False) -> dict[str, Any]:
+def skydive_browser_type(
+    pid: int,
+    text: str,
+    ref: str = "",
+    target_id: str = "",
+    tab_id: str = "",
+    confirm: bool = False,
+) -> dict[str, Any]:
     """Type into a browser tab element via CDP Input domain, protected by Privacy Shield."""
     epoch = get_run_epoch()
     allowed, msg = check_fence(epoch, require_do_mode=True)
@@ -1070,13 +1233,23 @@ def skydive_browser_type(pid: int, text: str, ref: str = "", confirm: bool = Fal
     verdict = check_text_safety(text)
     if verdict.level != "safe" and not confirm:
         return {"ok": False, "needs_confirmation": True, "error": verdict.reason}
-    args: dict[str, Any] = {"pid": pid, "text": text}
+    tid, tab = target_id, tab_id
+    if not (tid and tab):
+        bstate = _call_cua("get_browser_state", {"pid": pid})
+        d_tid, d_tab = extract_browser_ids(bstate)
+        tid, tab = tid or (d_tid or ""), tab or (d_tab or "")
+    if not (tid and tab):
+        return {
+            "ok": False,
+            "error": "No active CDP target_id/tab_id found for this browser PID. Use skydive_type / skydive_smart_act instead.",
+        }
+    args: dict[str, Any] = {"target_id": tid, "tab_id": tab, "text": text}
     if ref:
         args["ref"] = ref
     _set_acting(True, f"Browser typing ({len(text)})")
     res = _call_cua("browser_type", args)
     _set_acting(False, "")
-    log_action("skydive_browser_type", args, json.dumps(res)[:300], verdict.level)
+    log_action("skydive_browser_type", {"pid": pid, "target_id": tid, "len": len(text)}, json.dumps(res)[:300], verdict.level)
     return res
 
 

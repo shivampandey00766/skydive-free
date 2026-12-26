@@ -31,10 +31,22 @@ from src.safety import (
     restore_foreground_hwnd,
     write_state,
 )
+from src.win_compat import (
+    _quick_region_sig,
+    detect_obstacle,
+    extract_browser_ids,
+    get_process_exe_name,
+    get_window_title,
+    is_bg_unavailable,
+    is_chromium_or_electron,
+    is_unverifiable_bg_effect,
+    resolve_window_id,
+    wait_brief_change,
+)
 
 
 def _is_bg_unavailable(res: dict[str, Any]) -> bool:
-    return (not res.get("ok")) and ("background_unavailable" in json.dumps(res).lower())
+    return is_bg_unavailable(res)
 
 
 def _extract_elements(uia_data: Any) -> list[dict[str, Any]]:
@@ -159,19 +171,39 @@ def smart_act(
     write_state({"acting": True, "action_label": f"{action} · {label[:20]}"}, persist=False)
 
     try:
-        # -------- Layer 1: CDP DOM ref --------
+        resolved_wid = window_id if window_id is not None else resolve_window_id(pid)
+        before_title = get_window_title(resolved_wid)
+        before_sig = _quick_region_sig(resolved_wid)
+        exe_name = get_process_exe_name(pid)
+        chromium = is_chromium_or_electron(pid)
+
+        # -------- Layer 1: CDP DOM ref (cua-driver 0.22+ requires target_id + tab_id) --------
         if ref:
             ok, msg = check_fence(epoch, require_do_mode=True)
             if not ok:
                 return {"ok": False, "blocked": True, "layer": "fence", "error": msg}
-            if action == "type":
-                res = cua.call("browser_type", {"pid": pid, "ref": ref, "text": text})
-            else:
-                res = cua.call("browser_click", {"pid": pid, "ref": ref})
-            if res.get("ok"):
-                return {**res, "layer": "cdp", "target_matched": ref, "total_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+            bstate = cua.call("get_browser_state", {"pid": pid})
+            tid, tab_id = extract_browser_ids(bstate)
+            if tid and tab_id:
+                if action == "type":
+                    res = cua.call("browser_type", {"target_id": tid, "tab_id": tab_id, "ref": ref, "text": text})
+                else:
+                    res = cua.call("browser_click", {"target_id": tid, "tab_id": tab_id, "ref": ref})
+                if res.get("ok"):
+                    tc, sc, after_title = wait_brief_change(resolved_wid, before_title, before_sig)
+                    obs = detect_obstacle(after_title, exe_name)
+                    return {
+                        **res,
+                        "layer": "cdp",
+                        "target_matched": ref,
+                        "title_changed": tc,
+                        "screen_changed": sc,
+                        "after_title": after_title,
+                        **({"obstacle": obs} if obs else {}),
+                        "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    }
 
-        # -------- Layer 2: Windows UIA Element lookup --------
+        # -------- Layer 2: Windows UIA Element lookup (auto-fills required window_id) --------
         matched_elem: dict[str, Any] | None = None
         tx, ty = x, y
         layer_hint = "background"
@@ -179,7 +211,10 @@ def smart_act(
             ok, msg = check_fence(epoch, require_do_mode=True)
             if not ok:
                 return {"ok": False, "blocked": True, "layer": "fence", "error": msg}
-            uia_res = cua.call("get_window_state", {"pid": pid})
+            uia_args: dict[str, Any] = {"pid": pid}
+            if resolved_wid is not None:
+                uia_args["window_id"] = resolved_wid
+            uia_res = cua.call("get_window_state", uia_args)
             if uia_res.get("ok"):
                 matched_elem = match_uia_element(
                     _extract_elements(uia_res.get("data")),
@@ -198,14 +233,39 @@ def smart_act(
             ok, msg = check_fence(epoch, require_do_mode=True)
             if not ok:
                 return {"ok": False, "blocked": True, "layer": "fence", "error": msg}
-            res = cua.call("type_text", {"pid": pid, "text": text})
-            return {**res, "layer": "background", "total_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+            targs: dict[str, Any] = {"pid": pid, "text": text}
+            if resolved_wid is not None:
+                targs["window_id"] = resolved_wid
+            res = cua.call("type_text", targs)
+            used_layer = "background"
+            if _is_bg_unavailable(res) or (chromium and is_unverifiable_bg_effect(res)):
+                prev_hwnd = capture_foreground_hwnd()
+                mark_agent_input()
+                targs["delivery_mode"] = "foreground"
+                try:
+                    res = cua.call("type_text", targs)
+                finally:
+                    restore_foreground_hwnd(prev_hwnd)
+                used_layer = "foreground"
+            tc, sc, after_title = wait_brief_change(resolved_wid, before_title, before_sig)
+            return {
+                **res,
+                "layer": used_layer,
+                "title_changed": tc,
+                "screen_changed": sc,
+                "after_title": after_title,
+                "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
 
         if tx is None or ty is None:
+            obs = detect_obstacle(before_title, exe_name)
             return {
                 "ok": False,
                 "layer": "uia",
                 "error": f"No matching UIA element for target_name='{target_name}' automation_id='{automation_id}' and no fallback (x, y) provided.",
+                "active_title": before_title,
+                **({"obstacle": obs} if obs else {}),
+                "next_hint": "Call skydive_capture_fast/smart to see the live window visually and pass (x, y) coordinates.",
             }
 
         if annotate:
@@ -225,41 +285,57 @@ def smart_act(
             args: dict[str, Any] = {"pid": pid, "direction": direction, "amount": amount, "by": "line", "x": tx, "y": ty}
             tool = "scroll"
         elif action == "type":
-            # Focus target coordinate first, then type text
             cargs: dict[str, Any] = {"pid": pid, "x": tx, "y": ty}
-            if window_id is not None:
-                cargs["window_id"] = window_id
+            if resolved_wid is not None:
+                cargs["window_id"] = resolved_wid
             cres = cua.call("click", cargs)
-            if _is_bg_unavailable(cres):
-                prev_hwnd = capture_foreground_hwnd()
+            if _is_bg_unavailable(cres) or (chromium and is_unverifiable_bg_effect(cres)):
                 mark_agent_input()
                 cargs["delivery_mode"] = "foreground"
-                try:
-                    cua.call("click", cargs)
-                finally:
-                    restore_foreground_hwnd(prev_hwnd)
+                cua.call("click", cargs)
             ok, msg = check_fence(epoch, require_do_mode=True)
             if not ok:
                 return {"ok": False, "blocked": True, "layer": "fence", "error": msg}
-            res = cua.call("type_text", {"pid": pid, "text": text})
+            targs = {"pid": pid, "text": text}
+            if resolved_wid is not None:
+                targs["window_id"] = resolved_wid
+            res = cua.call("type_text", targs)
+            used_layer = layer_hint
+            if _is_bg_unavailable(res) or (chromium and is_unverifiable_bg_effect(res)):
+                prev_hwnd = capture_foreground_hwnd()
+                mark_agent_input()
+                targs["delivery_mode"] = "foreground"
+                try:
+                    res = cua.call("type_text", targs)
+                finally:
+                    restore_foreground_hwnd(prev_hwnd)
+                used_layer = "foreground"
+            tc, sc, after_title = wait_brief_change(resolved_wid, before_title, before_sig)
             return {
                 **res,
-                "layer": layer_hint,
+                "layer": used_layer,
                 "coords": [tx, ty],
                 "target_matched": (matched_elem or {}).get("name") or target_name or None,
+                "title_changed": tc,
+                "screen_changed": sc,
+                "after_title": after_title,
                 "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             }
         else:
             tool = action
             args = {"pid": pid, "x": tx, "y": ty}
 
-        if window_id is not None:
-            args["window_id"] = window_id
+        if resolved_wid is not None:
+            args["window_id"] = resolved_wid
         res = cua.call(tool, args)
         used_layer = layer_hint
 
         # -------- Layer 4: Foreground escalation + focus restoration --------
-        if _is_bg_unavailable(res):
+        # Also escalate Chromium/Electron clicks whose background effect is unverifiable!
+        need_fg = _is_bg_unavailable(res) or (
+            chromium and tool in ("click", "double_click", "right_click", "scroll") and is_unverifiable_bg_effect(res)
+        )
+        if need_fg:
             ok, msg = check_fence(epoch, require_do_mode=True)
             if not ok:
                 return {"ok": False, "blocked": True, "layer": "fence", "error": msg}
@@ -272,14 +348,24 @@ def smart_act(
                 restore_foreground_hwnd(prev_hwnd)
             used_layer = "foreground"
 
+        tc, sc, after_title = wait_brief_change(resolved_wid, before_title, before_sig)
+        obs = detect_obstacle(after_title, exe_name)
         write_state({"latency_ms": res.get("latency_ms")}, persist=False)
         log_action("skydive_smart_act", {"pid": pid, "action": action, "layer": used_layer, "x": tx, "y": ty}, json.dumps(res)[:300])
-        return {
+        out: dict[str, Any] = {
             **res,
             "layer": used_layer,
             "coords": [tx, ty],
             "target_matched": (matched_elem or {}).get("name") or target_name or None,
+            "title_changed": tc,
+            "screen_changed": sc,
+            "after_title": after_title,
             "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
+        if obs:
+            out["obstacle"] = obs
+        elif res.get("ok") and not sc and tool in ("click", "double_click"):
+            out["next_hint"] = "Click executed, but window pixels/title did not change. Capture a fresh frame to check coordinates or whether a modal/profile picker needs a foreground click."
+        return out
     finally:
         write_state({"acting": False, "action_label": ""}, persist=False)
