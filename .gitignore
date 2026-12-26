@@ -1,0 +1,37 @@
+# Runtime state, logs, tokens, and personal captures (never commit!)
+logs/
+*.log
+*.tmp
+*.bak
+*.skydive.*.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Environment / secrets
+.env
+.env.*
+
+# Personal compiled macros / history
+macros/*
+!macros/.gitkeep
+
+# Local personal scratch scripts
+check_maps_photos.py
+find_maps_no_photo.py
+open_maps_tab.py
+scan_20_no_photo.py
+demo_chrome.py
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

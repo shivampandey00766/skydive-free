@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "antigravity-skydive": {
+      "command": "skydive",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

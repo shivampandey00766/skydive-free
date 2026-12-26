@@ -1,0 +1,26 @@
+{
+  "enabled": true,
+  "redact_captures": true,
+  "block_typing_in_denied_apps": true,
+  "block_password_fields": true,
+  "deny_processes": [
+    "keepass.exe",
+    "keepassxc.exe",
+    "1password.exe",
+    "bitwarden.exe",
+    "lastpass.exe",
+    "dashlane.exe",
+    "enpass.exe",
+    "roboform.exe",
+    "nordpass.exe",
+    "protonpass.exe",
+    "authy.exe"
+  ],
+  "deny_title_patterns": [
+    "\\b(1password|bitwarden|keepass|lastpass|dashlane|nordpass|proton pass)\\b",
+    "\\b(enter password|sign in.*password|two-factor|2fa code|one-time password|otp)\\b",
+    "\\b(netbanking|online banking|internet banking|checkout|payment details|card number|cvv)\\b",
+    "\\b(secret key|api key|recovery phrase|seed phrase|private key)\\b"
+  ],
+  "redact_label": "PRIVACY SHIELD"
+}
